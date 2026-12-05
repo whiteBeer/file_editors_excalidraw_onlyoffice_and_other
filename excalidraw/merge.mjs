@@ -17,7 +17,11 @@ export function mergeElements(current, incoming) {
     if (!local || !keepLocal(local, remote)) map.set(remote.id, remote);
   }
   const elements = [...map.values()];
-  elements.sort((a, b) => String(a.index ?? '').localeCompare(String(b.index ?? '')));
+  elements.sort((a, b) => {
+    if (a.id === b.id || !a.index || !b.index) return 0;
+    if (a.index !== b.index) return a.index < b.index ? -1 : 1;
+    return a.id < b.id ? -1 : 1;
+  });
   return elements;
 }
 
