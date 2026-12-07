@@ -52,3 +52,17 @@ test('delta keeps only ids from the incoming message, with the stored winner', (
   );
   assert.equal(delta[0].version, 5);
 });
+
+test('fractional indices and equal-index ids follow scene order', () => {
+  const merged = mergeElements([shape('z', 1, 1, 'aa'), shape('b', 1, 1, 'aZ')], [shape('A', 1, 1, 'aZ')]);
+  assert.deepEqual(merged.map(({ id }) => id), ['A', 'b', 'z']);
+});
+
+test('legacy elements without indices keep insertion order', () => {
+  assert.deepEqual(mergeElements([{ id: 'z' }, { id: 'A' }], []).map(({ id }) => id), ['z', 'A']);
+});
+
+test('mixed legacy and indexed elements stay transitively sorted', () => {
+  const merged = mergeElements([shape('x', 1, 1, 'a2'), { id: 'l' }, shape('y', 1, 1, 'a1')], []);
+  assert.deepEqual(merged.map(({ id }) => id), ['l', 'y', 'x']);
+});
