@@ -34,6 +34,7 @@ services:
       ALLOW_PRIVATE_IP_ADDRESS: "true"
     volumes:
       - ../onlyoffice_data:/var/www/onlyoffice/Data
+      - ./onlyoffice/local-production-linux.json:/etc/onlyoffice/documentserver/local-production-linux.json:ro
       - ./onlyoffice/plugins/dept-highlighter:/var/www/onlyoffice/documentserver/sdkjs-plugins/dept-highlighter:ro
     networks:
       - project-net
