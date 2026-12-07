@@ -66,8 +66,8 @@ function distFile(rel) {
   return resolved;
 }
 
-const port = Number(process.env.BOARD_RELAY_PORT || 3010);
-const apiUrl = (process.env.BOARD_API_URL || 'http://localhost:8081').replace(/\/+$/, '');
+const port = Number(process.env.EXCALIDRAW_PORT || 3010);
+const apiUrl = (process.env.EXCALIDRAW_API_URL || 'http://localhost:8081').replace(/\/+$/, '');
 
 /** ponytail: в эфир уходит дельта по id. Полная сцена — только в ready и в сохранении на API. */
 const rooms = new Map();
@@ -94,9 +94,9 @@ async function saveScene(boardId, token, scene) {
   return response.ok;
 }
 
-const SAVE_MS = Number(process.env.BOARD_SAVE_MS) || 1500;
+const SAVE_MS = Number(process.env.EXCALIDRAW_SAVE_MS) || 1500;
 /** Повторная проверка права. Штрих её не ждёт: отзыв закрывает сокет сам. */
-const ACCESS_MS = Number(process.env.BOARD_ACCESS_MS) || 5000;
+const ACCESS_MS = Number(process.env.EXCALIDRAW_ACCESS_MS) || 5000;
 
 function roomOf(boardId) {
   let room = rooms.get(boardId);

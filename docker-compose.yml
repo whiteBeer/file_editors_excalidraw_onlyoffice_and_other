@@ -10,8 +10,8 @@ services:
     ports:
       - "${EXCALIDRAW_PORT}:3010"
     environment:
-      BOARD_RELAY_PORT: "3010"
-      BOARD_API_URL: ${EXCALIDRAW_API_URL}
+      EXCALIDRAW_PORT: "3010"
+      EXCALIDRAW_API_URL: ${EXCALIDRAW_API_URL}
     mem_limit: 256m
     cpus: 0.5
     networks:

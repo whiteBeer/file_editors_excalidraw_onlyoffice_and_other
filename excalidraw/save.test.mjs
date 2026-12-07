@@ -3,8 +3,8 @@ import { after, before, test } from 'node:test';
 
 import { WebSocket } from 'ws';
 
-process.env.BOARD_SAVE_MS = '40';
-process.env.BOARD_ACCESS_MS = '80';
+process.env.EXCALIDRAW_SAVE_MS = '40';
+process.env.EXCALIDRAW_ACCESS_MS = '80';
 const { httpServer, wss } = await import('./server.mjs');
 
 const recorded = [];
