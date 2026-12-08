@@ -1,6 +1,6 @@
 import { CaptureUpdateAction, Excalidraw, getSceneVersion, reconcileElements } from '@excalidraw/excalidraw';
 import { createRoot } from 'react-dom/client';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import '@excalidraw/excalidraw/index.css';
 
@@ -14,6 +14,7 @@ import {
 
 const COLLAB_COLORS = ['#846358', '#1e88e5', '#43a047', '#e53935', '#8e24aa', '#fb8c00', '#00897b', '#6d4c41'];
 const FLUSH_MS = 50;
+const APP_STATE_KEYS = ['viewBackgroundColor', 'gridSize', 'gridStep', 'gridModeEnabled'];
 
 function colorFor(userId) {
   const hex = COLLAB_COLORS[Math.abs(userId) % COLLAB_COLORS.length];
@@ -25,11 +26,24 @@ function asFiles(files) {
   return files;
 }
 
+function pickAppState(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return {};
+  const clean = {};
+  for (const key of APP_STATE_KEYS) {
+    if (state[key] !== undefined) clean[key] = state[key];
+  }
+  return clean;
+}
+
 function filesSignature(files) {
   const keys = Object.keys(files).sort();
   let size = 0;
   for (const key of keys) size += files[key]?.dataURL?.length ?? 0;
   return `${keys.join(',')}:${size}`;
+}
+
+function appStateSignature(state) {
+  return JSON.stringify(pickAppState(state));
 }
 
 function relaySocketUrl() {
@@ -48,9 +62,12 @@ function postParent(payload) {
 
 function Canvas({ session, theme }) {
   const apiRef = useRef(null);
-  const applyingRef = useRef(false);
+  const hydratedRef = useRef(false);
+  const applyingCountRef = useRef(0);
   const lastVersionRef = useRef(0);
   const lastFilesRef = useRef('');
+  const lastAppStateRef = useRef('');
+  const sentAppStateRef = useRef('');
   const wsRef = useRef(null);
   const flushTimerRef = useRef(null);
   const lastFlushAtRef = useRef(0);
@@ -59,21 +76,70 @@ function Canvas({ session, theme }) {
   const pointerAtRef = useRef(0);
   const closedRef = useRef(false);
   const deniedRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const localEditedBeforeReadyRef = useRef(false);
+  const pendingSaveRef = useRef(null);
   const collabRef = useRef(new Map());
+  const [canWrite, setCanWrite] = useState(session.canWrite === true);
+  const canWriteRef = useRef(canWrite);
+  canWriteRef.current = canWrite;
+
+  const initialData = useMemo(
+    () => ({
+      elements: Array.isArray(session.scene?.elements) ? session.scene.elements : [],
+      appState: pickAppState(session.scene?.appState),
+      files: asFiles(session.scene?.files),
+    }),
+    // Canvas перемонтируется по key={`${session.groupId}:${session.fileId}`}.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const beginApply = () => {
+    applyingCountRef.current += 1;
+  };
+
+  const endApplyNextFrame = () => {
+    window.requestAnimationFrame(() => {
+      applyingCountRef.current = Math.max(0, applyingCountRef.current - 1);
+    });
+  };
+
+  const setDirty = (next) => {
+    if (dirtyRef.current === next) return;
+    dirtyRef.current = next;
+    postParent({ type: 'board-dirty', dirty: next });
+  };
+
+  const snapshotScene = () => {
+    const api = apiRef.current;
+    if (!api) return { elements: [], appState: {}, files: {} };
+    return {
+      elements: [...api.getSceneElementsIncludingDeleted()],
+      appState: pickAppState(api.getAppState()),
+      files: asFiles(api.getFiles()),
+    };
+  };
 
   const absorbFiles = (files) => {
     const api = apiRef.current;
     if (!api) return;
     const normalized = asFiles(files);
-    rememberFileSizes(normalized, sentFileSizesRef.current);
     const list = Object.values(normalized);
-    if (list.length > 0) api.addFiles(list);
-    lastFilesRef.current = filesSignature(asFiles(api.getFiles()));
+    if (list.length === 0) return;
+    rememberFileSizes(normalized, sentFileSizesRef.current);
+    const merged = { ...asFiles(api.getFiles()), ...normalized };
+    lastFilesRef.current = filesSignature(merged);
+    api.addFiles(list);
   };
 
   const flushCollab = (force = false) => {
-    flushTimerRef.current = null;
-    if (applyingRef.current && !force) {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    if (!canWriteRef.current) return;
+    if (applyingCountRef.current > 0 && !force) {
       flushTimerRef.current = window.setTimeout(flushCollab, FLUSH_MS);
       return;
     }
@@ -84,15 +150,14 @@ function Canvas({ session, theme }) {
     const changed = pendingElements(elements, sentVersionsRef.current);
     const files = asFiles(api.getFiles());
     const filesDelta = pendingFiles(files, sentFileSizesRef.current);
+    const appState = pickAppState(api.getAppState());
+    const appStateSig = JSON.stringify(appState);
+    const appStateChanged = sentAppStateRef.current !== '' && appStateSig !== sentAppStateRef.current;
     lastVersionRef.current = getSceneVersion(elements);
     lastFilesRef.current = filesSignature(files);
+    lastAppStateRef.current = appStateSig;
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      if (changed.length > 0 || Object.keys(filesDelta).length > 0) {
-        postParent({ type: 'board-save', elements: [...elements], files });
-      }
-      return;
-    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     if (changed.length > 0) {
       ws.send(JSON.stringify({ type: 'elements', elements: changed }));
       rememberElementVersions(changed, sentVersionsRef.current);
@@ -101,21 +166,63 @@ function Canvas({ session, theme }) {
       ws.send(JSON.stringify({ type: 'files', files: filesDelta }));
       rememberFileSizes(filesDelta, sentFileSizesRef.current);
     }
+    if (appStateChanged && Object.keys(appState).length > 0) {
+      ws.send(JSON.stringify({ type: 'appState', appState }));
+      sentAppStateRef.current = appStateSig;
+    }
   };
 
-  const publishScene = () => {
-    if (applyingRef.current) return;
+  const publishScene = (_elements, appState, files) => {
     const api = apiRef.current;
     if (!api) return;
-    const elements = api.getSceneElementsIncludingDeleted();
-    const version = getSceneVersion(elements);
-    const signature = filesSignature(asFiles(api.getFiles()));
-    if (version === lastVersionRef.current && signature === lastFilesRef.current) return;
+    const allElements = api.getSceneElementsIncludingDeleted();
+    const normalizedFiles = asFiles(files ?? api.getFiles());
+    const version = getSceneVersion(allElements);
+    const signature = filesSignature(normalizedFiles);
+    const stateSig = appStateSignature(appState ?? api.getAppState());
+
+    // Первый onChange после монтирования — гидратация initialData и дефолтов appState Excalidraw.
+    if (!hydratedRef.current) {
+      hydratedRef.current = true;
+      lastVersionRef.current = version;
+      lastFilesRef.current = signature;
+      lastAppStateRef.current = stateSig;
+      sentAppStateRef.current = stateSig;
+      rememberElementVersions(allElements, sentVersionsRef.current);
+      rememberFileSizes(normalizedFiles, sentFileSizesRef.current);
+      return;
+    }
+
+    if (applyingCountRef.current > 0) {
+      lastVersionRef.current = version;
+      lastFilesRef.current = signature;
+      lastAppStateRef.current = stateSig;
+      sentAppStateRef.current = stateSig;
+      return;
+    }
+
+    if (!canWriteRef.current) return;
+
+    if (
+      version === lastVersionRef.current &&
+      signature === lastFilesRef.current &&
+      stateSig === lastAppStateRef.current
+    ) {
+      return;
+    }
+
+    setDirty(true);
     const socket = wsRef.current;
     const live = socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING);
     if (!live) {
-      flushCollab();
+      localEditedBeforeReadyRef.current = true;
+      lastVersionRef.current = version;
+      lastFilesRef.current = signature;
+      lastAppStateRef.current = stateSig;
       return;
+    }
+    if (socket.readyState === WebSocket.CONNECTING) {
+      localEditedBeforeReadyRef.current = true;
     }
     const wait = FLUSH_MS - (Date.now() - lastFlushAtRef.current);
     if (wait <= 0) {
@@ -126,6 +233,29 @@ function Canvas({ session, theme }) {
     flushTimerRef.current = window.setTimeout(flushCollab, wait);
   };
 
+  const requestSave = (requestId) => {
+    if (!canWriteRef.current) {
+      postParent({ type: 'board-save-result', requestId, ok: false, error: 'access_denied' });
+      return;
+    }
+    flushCollab(true);
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      postParent({
+        type: 'board-save-result',
+        requestId,
+        fallback: true,
+        scene: snapshotScene(),
+      });
+      return;
+    }
+    pendingSaveRef.current = requestId;
+    ws.send(JSON.stringify({ type: 'save', requestId }));
+  };
+
+  const requestSaveRef = useRef(requestSave);
+  requestSaveRef.current = requestSave;
+
   const connect = () => {
     if (deniedRef.current || closedRef.current) return;
     const previous = wsRef.current;
@@ -134,7 +264,14 @@ function Canvas({ session, theme }) {
     const ws = new WebSocket(relaySocketUrl());
     wsRef.current = ws;
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'join', boardId: session.boardId, token: session.token }));
+      ws.send(
+        JSON.stringify({
+          type: 'join',
+          groupId: session.groupId,
+          fileId: session.fileId,
+          token: session.token,
+        }),
+      );
     };
     ws.onmessage = (event) => {
       let message;
@@ -146,29 +283,74 @@ function Canvas({ session, theme }) {
       const api = apiRef.current;
       if (!api) return;
       if ((message.type === 'ready' || message.type === 'elements') && message.elements) {
-        applyingRef.current = true;
-        const before = api.getSceneElementsIncludingDeleted().map((element) => ({
+        beginApply();
+        const currentElements = api.getSceneElementsIncludingDeleted();
+        const before = currentElements.map((element) => ({
           id: element.id,
           version: element.version,
         }));
-        api.updateScene({
-          elements: reconcileElements(api.getSceneElementsIncludingDeleted(), message.elements, api.getAppState()),
-          captureUpdate: CaptureUpdateAction.NEVER,
-        });
-        const scene = api.getSceneElementsIncludingDeleted();
-        rememberAppliedScene(before, scene, sentVersionsRef.current);
-        lastVersionRef.current = getSceneVersion(scene);
+        const remoteAppState = message.type === 'ready' ? pickAppState(message.appState) : {};
+        const reconciled = reconcileElements(currentElements, message.elements, api.getAppState());
+        const currentAppState = pickAppState(api.getAppState());
+        const nextAppState = { ...currentAppState, ...remoteAppState };
+        const nextAppStateSig = JSON.stringify(nextAppState);
+        const needSceneUpdate =
+          getSceneVersion(reconciled) !== getSceneVersion(currentElements) ||
+          reconciled.length !== currentElements.length ||
+          nextAppStateSig !== JSON.stringify(currentAppState);
+        if (needSceneUpdate) {
+          api.updateScene({
+            elements: reconciled,
+            ...(Object.keys(remoteAppState).length > 0 ? { appState: remoteAppState } : {}),
+            captureUpdate: CaptureUpdateAction.NEVER,
+          });
+        }
+        rememberAppliedScene(before, reconciled, sentVersionsRef.current);
+        lastVersionRef.current = getSceneVersion(reconciled);
+        lastAppStateRef.current = nextAppStateSig;
+        sentAppStateRef.current = nextAppStateSig;
         if (message.type === 'ready' && message.files) absorbFiles(message.files);
-        applyingRef.current = false;
+        if (message.type === 'ready' && typeof message.canWrite === 'boolean') {
+          canWriteRef.current = message.canWrite;
+          setCanWrite(message.canWrite);
+        }
+        hydratedRef.current = true;
+        endApplyNextFrame();
         if (message.type === 'ready') {
           postParent({ type: 'board-live', live: true });
-          flushCollab();
+          const nextDirty =
+            canWriteRef.current && (message.dirty === true || localEditedBeforeReadyRef.current);
+          dirtyRef.current = nextDirty;
+          postParent({ type: 'board-dirty', dirty: nextDirty });
+          if (canWriteRef.current && localEditedBeforeReadyRef.current) {
+            localEditedBeforeReadyRef.current = false;
+            flushCollab(true);
+          }
+        } else if (canWriteRef.current) {
+          setDirty(true);
+        }
+      }
+      if (message.type === 'appState' && message.appState) {
+        const clean = pickAppState(message.appState);
+        if (Object.keys(clean).length > 0) {
+          beginApply();
+          const nextAppState = { ...pickAppState(api.getAppState()), ...clean };
+          const nextAppStateSig = JSON.stringify(nextAppState);
+          lastAppStateRef.current = nextAppStateSig;
+          sentAppStateRef.current = nextAppStateSig;
+          api.updateScene({
+            appState: clean,
+            captureUpdate: CaptureUpdateAction.NEVER,
+          });
+          endApplyNextFrame();
+          if (canWriteRef.current) setDirty(true);
         }
       }
       if (message.type === 'files' && message.files) {
-        applyingRef.current = true;
+        beginApply();
         absorbFiles(message.files);
-        applyingRef.current = false;
+        endApplyNextFrame();
+        if (canWriteRef.current) setDirty(true);
       }
       if (message.type === 'pointer' && message.userId && message.pointer) {
         collabRef.current.set(String(message.userId), {
@@ -186,27 +368,96 @@ function Canvas({ session, theme }) {
         }
         api.updateScene({ collaborators: collabRef.current });
       }
+      if (message.type === 'save_ack') {
+        if (pendingSaveRef.current === message.requestId) {
+          pendingSaveRef.current = null;
+        }
+        if (message.ok === true) {
+          localEditedBeforeReadyRef.current = false;
+          setDirty(false);
+        }
+        postParent({
+          type: 'board-save-result',
+          requestId: message.requestId || '',
+          ok: message.ok === true,
+          error: message.error || undefined,
+        });
+      }
+      if (message.type === 'saved') {
+        localEditedBeforeReadyRef.current = false;
+        setDirty(false);
+      }
       if (message.type === 'error') {
-        deniedRef.current = message.error === 'access_denied';
+        const revoked = message.error === 'access_denied' || message.error === 'write_revoked';
+        deniedRef.current = revoked;
         postParent({ type: 'board-live', live: false });
+        if (pendingSaveRef.current) {
+          const requestId = pendingSaveRef.current;
+          pendingSaveRef.current = null;
+          postParent({
+            type: 'board-save-result',
+            requestId,
+            ok: false,
+            error: revoked ? 'access_denied' : 'save_failed',
+          });
+        }
+        if (revoked) postParent({ type: 'board-revoked', error: message.error });
         ws.close();
       }
     };
     ws.onclose = () => {
       if (wsRef.current !== ws) return;
       postParent({ type: 'board-live', live: false });
+      if (pendingSaveRef.current) {
+        const requestId = pendingSaveRef.current;
+        pendingSaveRef.current = null;
+        postParent({
+          type: 'board-save-result',
+          requestId,
+          fallback: true,
+          scene: snapshotScene(),
+        });
+      }
       if (!closedRef.current && !deniedRef.current) window.setTimeout(connect, 3000);
     };
   };
 
+  const connectRef = useRef(connect);
+  connectRef.current = connect;
+
+  const handleExcalidrawAPI = useCallback((api) => {
+    if (apiRef.current === api) return;
+    apiRef.current = api;
+    const elements = api.getSceneElementsIncludingDeleted();
+    const files = asFiles(api.getFiles());
+    const appStateSig = appStateSignature(api.getAppState());
+    lastVersionRef.current = getSceneVersion(elements);
+    lastFilesRef.current = filesSignature(files);
+    lastAppStateRef.current = appStateSig;
+    sentAppStateRef.current = appStateSig;
+    rememberElementVersions(elements, sentVersionsRef.current);
+    rememberFileSizes(files, sentFileSizesRef.current);
+    connectRef.current();
+  }, []);
+
   useEffect(() => {
     closedRef.current = false;
-    const flushNow = () => flushCollab(true);
-    window.addEventListener('pagehide', flushNow);
+    const onMessage = (event) => {
+      if (event.source !== window.parent) return;
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'board-request-save') {
+        requestSaveRef.current(typeof data.requestId === 'string' ? data.requestId : '');
+      }
+    };
+    window.addEventListener('message', onMessage);
     return () => {
       closedRef.current = true;
-      window.removeEventListener('pagehide', flushNow);
-      flushNow();
+      window.removeEventListener('message', onMessage);
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
       wsRef.current?.close();
     };
   }, []);
@@ -214,25 +465,15 @@ function Canvas({ session, theme }) {
   return (
     <Excalidraw
       aiEnabled={false}
-      excalidrawAPI={(api) => {
-        apiRef.current = api;
-        const elements = api.getSceneElementsIncludingDeleted();
-        const files = asFiles(api.getFiles());
-        lastVersionRef.current = getSceneVersion(elements);
-        lastFilesRef.current = filesSignature(files);
-        rememberElementVersions(elements, sentVersionsRef.current);
-        rememberFileSizes(files, sentFileSizesRef.current);
-        connect();
-      }}
-      initialData={{
-        elements: Array.isArray(session.scene?.elements) ? session.scene.elements : [],
-        files: asFiles(session.scene?.files),
-      }}
+      excalidrawAPI={handleExcalidrawAPI}
+      initialData={initialData}
       isCollaborating
       langCode="ru-RU"
       theme={theme}
+      viewModeEnabled={!canWrite}
       onChange={publishScene}
       onPointerUpdate={(payload) => {
+        if (!canWriteRef.current) return;
         const now = Date.now();
         if (now - pointerAtRef.current < 50) return;
         pointerAtRef.current = now;
@@ -253,7 +494,7 @@ function App() {
       if (event.source !== window.parent) return;
       const data = event.data;
       if (!data || typeof data !== 'object') return;
-      if (data.type === 'board-open' && data.config?.boardId && data.config.token) {
+      if (data.type === 'board-open' && data.config?.groupId && data.config?.fileId && data.config.token) {
         setSession(data.config);
         if (data.config.theme === 'dark' || data.config.theme === 'light') setTheme(data.config.theme);
       }
@@ -265,7 +506,7 @@ function App() {
   }, []);
 
   if (!session) return null;
-  return <Canvas key={session.boardId} session={session} theme={theme} />;
+  return <Canvas key={`${session.groupId}:${session.fileId}`} session={session} theme={theme} />;
 }
 
 createRoot(document.getElementById('root')).render(<App />);

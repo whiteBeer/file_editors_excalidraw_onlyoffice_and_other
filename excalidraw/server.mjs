@@ -11,13 +11,12 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(rootDir, 'dist');
 const apiFile = path.join(rootDir, 'public', 'api.js');
 
-const boardPrefixes = ['/excalidraw'];
+const BOARD_PREFIX = '/excalidraw';
+const APP_STATE_KEYS = ['viewBackgroundColor', 'gridSize', 'gridStep', 'gridModeEnabled'];
 
 function stripBoardPrefix(pathname) {
-  for (const prefix of boardPrefixes) {
-    if (pathname === prefix || pathname === `${prefix}/`) return '/';
-    if (pathname.startsWith(`${prefix}/`)) return pathname.slice(prefix.length) || '/';
-  }
+  if (pathname === BOARD_PREFIX || pathname === `${BOARD_PREFIX}/`) return '/';
+  if (pathname.startsWith(`${BOARD_PREFIX}/`)) return pathname.slice(BOARD_PREFIX.length) || '/';
   return pathname;
 }
 
@@ -32,8 +31,10 @@ export function classify(pathname) {
     if (rel === '' || rel.split('/').includes('..')) return { type: 'missing' };
     return { type: 'file', rel };
   }
-  const revoke = route.match(/^\/boards\/(\d+)\/revoke$/);
-  if (revoke) return { type: 'revoke', boardId: Number(revoke[1]) };
+  const revoke = route.match(/^\/file-groups\/(\d+)\/files\/(\d+)\/revoke$/);
+  if (revoke) {
+    return { type: 'revoke', groupId: Number(revoke[1]), fileId: Number(revoke[2]) };
+  }
   return { type: 'missing' };
 }
 
@@ -69,21 +70,31 @@ function distFile(rel) {
 const port = Number(process.env.EXCALIDRAW_PORT || 3010);
 const apiUrl = (process.env.EXCALIDRAW_API_URL || 'http://localhost:8081').replace(/\/+$/, '');
 
-/** ponytail: в эфир уходит дельта по id. Полная сцена — только в ready и в сохранении на API. */
+/** ponytail: в эфир уходит дельта по id. Полная сцена — только в ready и по явной команде save. */
 const rooms = new Map();
 
-async function loadBoard(boardId, token, accessOnly = false) {
+function roomKey(groupId, fileId) {
+  return `${groupId}:${fileId}`;
+}
+
+function excalidrawApiPath(groupId, fileId) {
+  return `${apiUrl}/spa/api/file-groups/${groupId}/files/${fileId}/excalidraw`;
+}
+
+async function loadFile(groupId, fileId, token, accessOnly = false) {
   const query = accessOnly ? '?access=1' : '';
-  const response = await fetch(`${apiUrl}/spa/api/documents-flow/boards/${boardId}${query}`, {
+  const response = await fetch(`${excalidrawApiPath(groupId, fileId)}${query}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (response.status === 401 || response.status === 403) return { denied: true };
+  if (response.status === 401 || response.status === 403 || response.status === 404) {
+    return { denied: true };
+  }
   if (!response.ok) return null;
   return response.json();
 }
 
-async function saveScene(boardId, token, scene) {
-  const response = await fetch(`${apiUrl}/spa/api/documents-flow/boards/${boardId}/scene`, {
+async function saveScene(groupId, fileId, token, scene) {
+  const response = await fetch(excalidrawApiPath(groupId, fileId), {
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -91,30 +102,47 @@ async function saveScene(boardId, token, scene) {
     },
     body: JSON.stringify(scene),
   });
-  return response.ok;
+  if (response.ok) return { ok: true };
+  if (response.status === 401 || response.status === 403 || response.status === 404) {
+    return { ok: false, error: 'access_denied' };
+  }
+  if (response.status === 413) {
+    return { ok: false, error: 'file_group_file_too_large' };
+  }
+  if (response.status === 400) {
+    try {
+      const body = await response.json();
+      if (body?.error === 'file_group_file_too_large') {
+        return { ok: false, error: 'file_group_file_too_large' };
+      }
+    } catch {
+      // ignore non-JSON body
+    }
+  }
+  return { ok: false, error: 'save_failed' };
 }
 
-const SAVE_MS = Number(process.env.EXCALIDRAW_SAVE_MS) || 1500;
 /** Повторная проверка права. Штрих её не ждёт: отзыв закрывает сокет сам. */
 const ACCESS_MS = Number(process.env.EXCALIDRAW_ACCESS_MS) || 5000;
 
-function roomOf(boardId) {
-  let room = rooms.get(boardId);
+function roomOf(groupId, fileId) {
+  const key = roomKey(groupId, fileId);
+  let room = rooms.get(key);
   if (!room) {
     room = {
+      key,
+      groupId,
+      fileId,
       elements: [],
+      appState: {},
       files: {},
       clients: new Set(),
       seeded: false,
       dirty: false,
-      timer: null,
-      revision: 0,
-      writerToken: null,
-      failures: 0,
       pins: 0,
       revoked: new Set(),
     };
-    rooms.set(boardId, room);
+    rooms.set(key, room);
   }
   return room;
 }
@@ -123,6 +151,15 @@ function filesOf(scene) {
   const files = scene?.files;
   if (!files || typeof files !== 'object' || Array.isArray(files)) return {};
   return files;
+}
+
+function appStateOf(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean = {};
+  for (const key of APP_STATE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(raw, key)) clean[key] = raw[key];
+  }
+  return clean;
 }
 
 function enqueue(room, task) {
@@ -134,20 +171,17 @@ function enqueue(room, task) {
   return run;
 }
 
-async function joinRoom(room, boardId, token) {
+async function joinRoom(room, token) {
   return enqueue(room, async () => {
-    // Комната уже со сценой: второй вход только проверяет право, без TEXT scene.
-    const loaded = await loadBoard(boardId, token, room.seeded);
-    const me = loaded?.board?.me;
+    // Комната уже со сценой: второй вход только проверяет право, без чтения файла из MinIO.
+    const loaded = await loadFile(room.groupId, room.fileId, token, room.seeded);
+    const me = loaded?.file?.me;
     if (!me?.id) return null;
-    if (room.revoked.has(me.id)) {
-      const fresh = room.seeded ? loaded : await loadBoard(boardId, token, true);
-      if (fresh?.board?.me?.id !== me.id) return null;
-      room.revoked.delete(me.id);
-    }
+    room.revoked.delete(me.id);
     if (!room.seeded) {
-      room.elements = Array.isArray(loaded.board.scene?.elements) ? loaded.board.scene.elements : [];
-      room.files = filesOf(loaded.board.scene);
+      room.elements = Array.isArray(loaded.file.scene?.elements) ? loaded.file.scene.elements : [];
+      room.appState = appStateOf(loaded.file.scene?.appState);
+      room.files = filesOf(loaded.file.scene);
       room.seeded = true;
     }
     return loaded;
@@ -169,45 +203,41 @@ function broadcast(room, payload, except) {
   }
 }
 
-function tokenOf(room) {
-  for (const client of room.clients) {
-    if (client.token) return client.token;
-  }
-  return null;
-}
-
-function tokenExcept(room, skip) {
-  for (const client of room.clients) {
-    if (client !== skip && client.token) return client.token;
-  }
-  return null;
-}
-
 function admitted(room, client) {
   return Boolean(room && client) && room.clients.has(client) && !room.revoked.has(client.userId);
 }
 
-function revokeUsers(room, boardId, userIds, keeperToken) {
+function dropIfIdle(room) {
+  if (rooms.get(room.key) !== room || room.pins || room.clients.size) return;
+  rooms.delete(room.key);
+}
+
+function evictClient(room, client, errorCode) {
+  stopAccessWatch(client);
+  room.clients.delete(client);
+  client.token = '';
+  client.ws.client = null;
+  send(client.ws, { type: 'error', error: errorCode });
+  client.ws.close();
+}
+
+function closeEntireRoom(room) {
+  for (const client of [...room.clients]) {
+    evictClient(room, client, 'access_denied');
+  }
+  dropIfIdle(room);
+}
+
+function revokeUsers(room, userIds, errorCode = 'access_denied') {
   const ids = new Set(userIds);
   for (const id of ids) room.revoked.add(id);
   const doomed = [...room.clients].filter((client) => ids.has(client.userId));
   if (doomed.length === 0) return;
-  const emptying = room.clients.size === doomed.length;
   for (const client of doomed) {
-    stopAccessWatch(client);
-    if (room.writerToken === client.token) room.writerToken = null;
-    room.clients.delete(client);
-    client.token = '';
-    client.ws.client = null;
-    send(client.ws, { type: 'error', error: 'access_denied' });
-    client.ws.close();
+    evictClient(room, client, errorCode);
   }
-  if (keeperToken) room.writerToken = keeperToken;
   broadcast(room, { type: 'presence', users: presence(room) });
-  if (!emptying || !room.dirty) return;
-  clearTimeout(room.timer);
-  room.timer = null;
-  void flush(room, boardId).then((result) => settle(room, boardId, result));
+  dropIfIdle(room);
 }
 
 function stopAccessWatch(client) {
@@ -216,109 +246,74 @@ function stopAccessWatch(client) {
   client.accessTimer = null;
 }
 
-function watchAccess(room, boardId, client) {
+function watchAccess(room, client) {
   stopAccessWatch(client);
   const timer = setTimeout(() => {
     client.accessTimer = null;
-    void recheckAccess(room, boardId, client);
+    void recheckAccess(room, client);
   }, ACCESS_MS);
   timer.unref?.();
   client.accessTimer = timer;
 }
 
-/** Сбой API сокет не рвёт. Отказ права — рвёт, уже принятый штрих не откатывает. */
-async function recheckAccess(room, boardId, client) {
+/** Сбой API сокет не рвёт. Отказ права или снятие записи — рвёт, уже принятый штрих не откатывает. */
+async function recheckAccess(room, client) {
   if (!room.clients.has(client) || room.revoked.has(client.userId)) return;
   let loaded;
   try {
-    loaded = await loadBoard(boardId, client.token, true);
+    loaded = await loadFile(room.groupId, room.fileId, client.token, true);
   } catch (error) {
     console.error(error);
-    if (room.clients.has(client)) watchAccess(room, boardId, client);
+    if (room.clients.has(client)) watchAccess(room, client);
     return;
   }
   if (!room.clients.has(client) || room.revoked.has(client.userId)) return;
-  if (loaded?.board?.me?.id === client.userId) {
-    watchAccess(room, boardId, client);
-    return;
-  }
   if (loaded?.denied) {
-    revokeUsers(room, boardId, [client.userId], tokenExcept(room, client));
+    revokeUsers(room, [client.userId], 'access_denied');
     return;
   }
-  watchAccess(room, boardId, client);
-}
-
-function captureWrite(room, fallbackToken) {
-  const live = tokenOf(room);
-  if (live) room.writerToken = live;
-  else if (fallbackToken) room.writerToken = fallbackToken;
-  return {
-    token: room.writerToken,
-    revision: room.revision,
-    scene: { elements: room.elements.slice(), files: room.files },
-  };
-}
-
-function arm(room, boardId, delay) {
-  clearTimeout(room.timer);
-  const timer = setTimeout(() => {
-    room.timer = null;
-    void flush(room, boardId).then((result) => settle(room, boardId, result));
-  }, delay);
-  timer.unref?.();
-  room.timer = timer;
-}
-
-async function flush(room, boardId) {
-  return enqueue(room, async () => {
-    if (!room.dirty) return 'clean';
-    const write = captureWrite(room);
-    if (!write.token) {
-      console.error(`board ${boardId}: save skipped, no token`);
-      return 'blocked';
+  if (loaded?.file?.me?.id === client.userId) {
+    if (client.canWrite && loaded.file.canWrite !== true) {
+      revokeUsers(room, [client.userId], 'write_revoked');
+      return;
     }
-    let ok = false;
-    try {
-      ok = await saveScene(boardId, write.token, write.scene);
-    } catch (error) {
-      console.error(error);
-    }
-    if (room.revision !== write.revision) return 'stale';
-    if (!ok) {
-      console.error(`board ${boardId}: save failed`);
-      return 'error';
-    }
-    room.dirty = false;
-    return 'saved';
-  });
-}
-
-function dropIfIdle(room, boardId) {
-  if (rooms.get(boardId) !== room || room.pins || room.clients.size || room.dirty) return;
-  rooms.delete(boardId);
-}
-
-function settle(room, boardId, result) {
-  if (result === 'stale') {
-    if (!room.timer) arm(room, boardId, 0);
+    watchAccess(room, client);
     return;
   }
-  if (result === 'saved' || result === 'clean') {
-    room.failures = 0;
-    dropIfIdle(room, boardId);
-    return;
-  }
-  // ponytail: retry is in-memory. Process exit drops it; persist the queue if a restart must keep the scene.
-  room.failures += 1;
-  arm(room, boardId, Math.min(30_000, 1000 * 2 ** Math.min(room.failures, 5)));
+  watchAccess(room, client);
 }
 
-function scheduleSave(room, boardId) {
-  room.revision += 1;
-  room.dirty = true;
-  captureWrite(room);
-  arm(room, boardId, SAVE_MS);
+/** Явное сохранение по кнопке «Сохранить» — как forcesave в OnlyOffice. */
+async function commitRoom(room, client) {
+  room.pins += 1;
+  try {
+    return await enqueue(room, async () => {
+      if (!admitted(room, client) || !client.canWrite) {
+        return { ok: false, error: 'access_denied' };
+      }
+      const scene = {
+        elements: room.elements.slice(),
+        appState: { ...room.appState },
+        files: room.files,
+      };
+      let result = { ok: false, error: 'save_failed' };
+      try {
+        result = await saveScene(room.groupId, room.fileId, client.token, scene);
+      } catch (error) {
+        console.error(error);
+      }
+      if (!result.ok) {
+        console.error(`file ${room.key}: save failed (${result.error})`);
+        return { ok: false, error: result.error || 'save_failed' };
+      }
+      room.dirty = false;
+      broadcast(room, { type: 'saved' }, client.ws);
+      return { ok: true };
+    });
+  } finally {
+    room.pins -= 1;
+    dropIfIdle(room);
+  }
 }
 
 export const httpServer = createServer((req, res) => {
@@ -335,7 +330,7 @@ export const httpServer = createServer((req, res) => {
   }
   const route = classify(pathname);
   if (route.type === 'revoke') {
-    void handleRevoke(req, res, route.boardId).catch((error) => {
+    void handleRevoke(req, res, route.groupId, route.fileId).catch((error) => {
       console.error(error);
       if (!res.headersSent) res.writeHead(500, corsHeaders(req));
       res.end();
@@ -371,7 +366,8 @@ export const httpServer = createServer((req, res) => {
   res.end();
 });
 
-export const wss = new WebSocketServer({ server: httpServer, maxPayload: 8_000_000 });
+// 10 МБ — потолок .excalidraw в FileGroups; небольшой запас под обёртку WS-сообщения.
+export const wss = new WebSocketServer({ server: httpServer, maxPayload: 12_000_000 });
 
 wss.on('connection', (socket) => {
   socket.on('message', (raw) => {
@@ -382,18 +378,13 @@ wss.on('connection', (socket) => {
     });
   });
   socket.on('close', () => {
-    const boardId = socket.boardId;
-    const room = rooms.get(boardId);
+    const room = rooms.get(socket.roomKey);
     if (!room || !socket.client) return;
-    const last = room.clients.size === 1;
-    if (last) captureWrite(room, socket.client.token);
     stopAccessWatch(socket.client);
     room.clients.delete(socket.client);
     broadcast(room, { type: 'presence', users: presence(room) });
-    if (!last) return;
-    clearTimeout(room.timer);
-    room.timer = null;
-    void flush(room, boardId).then((result) => settle(room, boardId, result));
+    // Без «Сохранить» в MinIO не пишем: когда все вышли, комната очищается как в OnlyOffice.
+    dropIfIdle(room);
   });
 });
 
@@ -407,59 +398,102 @@ async function onMessage(socket, raw) {
   if (!message || typeof message !== 'object') return;
 
   if (message.type === 'join') {
-    const boardId = Number(message.boardId);
+    const groupId = Number(message.groupId);
+    const fileId = Number(message.fileId);
     const token = typeof message.token === 'string' ? message.token : '';
-    if (!Number.isInteger(boardId) || boardId <= 0 || token === '') {
+    if (!Number.isInteger(groupId) || groupId <= 0 || !Number.isInteger(fileId) || fileId <= 0 || token === '') {
       send(socket, { type: 'error', error: 'invalid_json' });
       socket.close();
       return;
     }
-    const room = roomOf(boardId);
+    const room = roomOf(groupId, fileId);
     room.pins += 1;
     try {
-      const loaded = await joinRoom(room, boardId, token);
-      const me = loaded?.board?.me;
+      const loaded = await joinRoom(room, token);
+      const file = loaded?.file;
+      const me = file?.me;
       if (!me?.id || room.revoked.has(me.id)) {
         send(socket, { type: 'error', error: 'access_denied' });
         socket.close();
         return;
       }
-      const client = { ws: socket, token, userId: me.id, name: me.fullName || 'Участник' };
+      const canWrite = file.canWrite === true;
+      const client = {
+        ws: socket,
+        token,
+        userId: me.id,
+        name: me.fullName || 'Участник',
+        canWrite,
+      };
       socket.client = client;
-      socket.boardId = boardId;
+      socket.roomKey = room.key;
       room.clients.add(client);
-      room.writerToken = token;
-      watchAccess(room, boardId, client);
+      watchAccess(room, client);
       send(socket, {
         type: 'ready',
         elements: room.elements,
+        appState: room.appState,
         files: room.files,
+        canWrite,
+        dirty: room.dirty,
         users: presence(room),
       });
       broadcast(room, { type: 'presence', users: presence(room) }, socket);
     } finally {
       room.pins -= 1;
-      dropIfIdle(room, boardId);
+      dropIfIdle(room);
     }
     return;
   }
 
-  const room = rooms.get(socket.boardId);
+  const room = rooms.get(socket.roomKey);
   if (!admitted(room, socket.client)) return;
-  const boardId = socket.boardId;
+
+  if (message.type === 'save') {
+    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
+    if (!socket.client.canWrite) {
+      send(socket, { type: 'save_ack', requestId, ok: false, error: 'access_denied' });
+      return;
+    }
+    const result = await commitRoom(room, socket.client);
+    send(socket, {
+      type: 'save_ack',
+      requestId,
+      ok: result.ok === true,
+      ...(result.error ? { error: result.error } : {}),
+    });
+    return;
+  }
+
+  // Зрители в режиме просмотра не могут менять сцену или слать курсоры.
+  if (!socket.client.canWrite) return;
 
   if (message.type === 'elements' && Array.isArray(message.elements)) {
     room.elements = mergeElements(room.elements, message.elements);
     const delta = deltaOf(room.elements, message.elements);
-    if (delta.length > 0) broadcast(room, { type: 'elements', elements: delta }, socket);
-    scheduleSave(room, boardId);
+    if (delta.length > 0) {
+      room.dirty = true;
+      broadcast(room, { type: 'elements', elements: delta }, socket);
+    }
     return;
   }
 
   if (message.type === 'files' && message.files && typeof message.files === 'object' && !Array.isArray(message.files)) {
-    room.files = { ...room.files, ...message.files };
-    broadcast(room, { type: 'files', files: message.files }, socket);
-    scheduleSave(room, boardId);
+    if (Object.keys(message.files).length > 0) {
+      room.dirty = true;
+      room.files = { ...room.files, ...message.files };
+      broadcast(room, { type: 'files', files: message.files }, socket);
+    }
+    return;
+  }
+
+  if (message.type === 'appState' && message.appState && typeof message.appState === 'object' && !Array.isArray(message.appState)) {
+    const clean = appStateOf(message.appState);
+    if (Object.keys(clean).length > 0) {
+      room.dirty = true;
+      room.appState = { ...room.appState, ...clean };
+      broadcast(room, { type: 'appState', appState: clean }, socket);
+    }
     return;
   }
 
@@ -530,7 +564,7 @@ function userIdsOf(body) {
   return ids;
 }
 
-async function handleRevoke(req, res, boardId) {
+async function handleRevoke(req, res, groupId, fileId) {
   const headers = corsHeaders(req);
   if (req.method === 'OPTIONS') {
     res.writeHead(204, headers);
@@ -550,8 +584,9 @@ async function handleRevoke(req, res, boardId) {
     res.end();
     return;
   }
-  const userIds = userIdsOf(body);
-  if (!userIds) {
+  const closeRoom = body?.closeRoom === true;
+  const userIds = closeRoom ? [] : userIdsOf(body);
+  if (!closeRoom && !userIds) {
     res.writeHead(400, headers);
     res.end();
     return;
@@ -559,21 +594,31 @@ async function handleRevoke(req, res, boardId) {
   const token = bearer(req);
   let loaded;
   try {
-    loaded = await loadBoard(boardId, token, true);
+    loaded = await loadFile(groupId, fileId, token, true);
   } catch (error) {
     console.error(error);
     res.writeHead(503, headers);
     res.end();
     return;
   }
-  const me = loaded?.board?.me;
-  if (!loaded || loaded.denied || !loaded.board?.canManage || !me?.id) {
+  const me = loaded?.file?.me;
+  if (!loaded || loaded.denied || !loaded.file?.canManage || !me?.id) {
     res.writeHead(loaded ? 403 : 503, headers);
     res.end();
     return;
   }
-  const room = rooms.get(boardId);
-  if (room) revokeUsers(room, boardId, userIds.filter((id) => id !== me.id), token);
+  const room = rooms.get(roomKey(groupId, fileId));
+  if (room) {
+    if (closeRoom) {
+      closeEntireRoom(room);
+    } else {
+      revokeUsers(
+        room,
+        userIds.filter((id) => id !== me.id),
+        'access_denied',
+      );
+    }
+  }
   res.writeHead(204, headers);
   res.end();
 }
@@ -581,6 +626,6 @@ async function handleRevoke(req, res, boardId) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   httpServer.listen(port, () => {
-    console.log(`board relay on :${port}`);
+    console.log(`excalidraw relay on :${port}`);
   });
 }

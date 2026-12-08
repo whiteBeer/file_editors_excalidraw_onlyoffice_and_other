@@ -58,26 +58,25 @@
 | `ONLYOFFICE_JWT_SECRET` | _(пусто)_ | Общий HS256-секрет для подписи обмена между OnlyOffice и бэкендом |
 
 Дополнительные необязательные переменные для `excalidraw/server.mjs`:
-- `EXCALIDRAW_SAVE_MS` (по умолчанию `1500`) — задержка debounce перед сохранением сцены в API (мс);
 - `EXCALIDRAW_ACCESS_MS` (по умолчанию `5000`) — интервал фоновой перепроверки прав подключённых участников (мс).
 
 ## Excalidraw (`excalidraw/`)
 
 ### Архитектура и маршруты
 
-`server.mjs` отдаёт встроенный скрипт `api.js`, собранную статику редактора из `dist/` и держит WebSocket-комнаты по `boardId`.
+`server.mjs` отдаёт встроенный скрипт `api.js`, собранную статику редактора из `dist/` и держит WebSocket-комнаты по `{groupId}:{fileId}`.
 
 Поддерживаются прямые пути и пути с префиксом `/excalidraw` (для проксирования через nginx):
 
 - `GET /` или `GET /excalidraw` — healthcheck (`200 ok`);
 - `GET /api.js` или `GET /excalidraw/api.js` — загрузчик `window.BoardAPI.Editor(elementId, config)`;
 - `GET /editor/` или `GET /excalidraw/editor/` — страница редактора (без завершающего слэша выполняется `302` редирект);
-- `POST /boards/{id}/revoke` или `POST /excalidraw/boards/{id}/revoke` — мгновенное отключение отозванных участников от активной комнаты (`{ "userIds": [...] }`, требуется токен владельца/администратора доски);
-- `WS /` или `WS /excalidraw/` — синхронизация элементов (`elements`), файлов (`files`), курсоров (`pointer`) и состава участников (`presence`).
+- `POST /file-groups/{groupId}/files/{fileId}/revoke` или `POST /excalidraw/file-groups/{groupId}/files/{fileId}/revoke` — мгновенное отключение отозванных участников (`{ "userIds": [...] }`) или закрытие всей комнаты при удалении файла (`{ "closeRoom": true }`), требуется токен владельца каталога;
+- `WS /` или `WS /excalidraw/` — синхронизация элементов (`elements`), файлов (`files`), настроек холста (`appState`), курсоров (`pointer`) и состава участников (`presence`); участники без права записи работают в режиме просмотра (`viewModeEnabled`).
 
 Загрузка и сохранение сцен выполняются через `EXCALIDRAW_API_URL`:
-- `GET /spa/api/documents-flow/boards/{id}` (и `?access=1` для проверки прав без загрузки сцены);
-- `PUT /spa/api/documents-flow/boards/{id}/scene`.
+- `GET /spa/api/file-groups/{groupId}/files/{fileId}/excalidraw` (и `?access=1` для проверки прав без загрузки файла из MinIO);
+- `PUT /spa/api/file-groups/{groupId}/files/{fileId}/excalidraw`.
 
 ### Локальная разработка и тесты
 

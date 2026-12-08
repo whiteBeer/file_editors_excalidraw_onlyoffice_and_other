@@ -29,13 +29,27 @@ test('paths that leave the editor directory are missing', () => {
   assert.deepEqual(classify('/secret'), { type: 'missing' });
 });
 
-test('revoke is a board route with and without the nginx prefix', () => {
-  assert.deepEqual(classify('/boards/4/revoke'), { type: 'revoke', boardId: 4 });
-  assert.deepEqual(classify('/excalidraw/boards/4/revoke'), { type: 'revoke', boardId: 4 });
+test('revoke is a file-group file route with and without the nginx prefix', () => {
+  assert.deepEqual(classify('/file-groups/4/files/19/revoke'), {
+    type: 'revoke',
+    groupId: 4,
+    fileId: 19,
+  });
+  assert.deepEqual(classify('/excalidraw/file-groups/4/files/19/revoke'), {
+    type: 'revoke',
+    groupId: 4,
+    fileId: 19,
+  });
 });
 
-test('retired board-relay routes are missing', () => {
-  for (const suffix of ['', '/api.js', '/editor', '/editor/assets/index.js', '/boards/15/revoke']) {
-    assert.deepEqual(classify('/board-relay' + suffix), { type: 'missing' });
+test('retired board routes are missing', () => {
+  for (const pathname of [
+    '/boards/4/revoke',
+    '/excalidraw/boards/4/revoke',
+    '/board-relay',
+    '/board-relay/api.js',
+    '/board-relay/editor',
+  ]) {
+    assert.deepEqual(classify(pathname), { type: 'missing' });
   }
 });

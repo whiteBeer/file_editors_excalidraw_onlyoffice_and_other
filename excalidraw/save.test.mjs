@@ -3,52 +3,47 @@ import { after, before, test } from 'node:test';
 
 import { WebSocket } from 'ws';
 
-process.env.EXCALIDRAW_SAVE_MS = '40';
 process.env.EXCALIDRAW_ACCESS_MS = '80';
 const { httpServer, wss } = await import('./server.mjs');
 
 const recorded = [];
 const gets = [];
-const gates = new Map();
-const failBoards = new Set();
+const failFiles = new Set();
+const tooLargeFiles = new Set();
 const users = new Map();
-const accessGates = new Map();
-const accessEntered = new Map();
-const releaseAccess = [];
 const realFetch = globalThis.fetch;
 
 globalThis.fetch = async (url, init) => {
   const href = String(url);
-  if (!href.includes('/spa/api/documents-flow/boards/')) return realFetch(url, init);
-  const boardId = Number(href.match(/boards\/(\d+)/)?.[1]);
+  const match = href.match(/\/spa\/api\/file-groups\/(\d+)\/files\/(\d+)\/excalidraw/);
+  if (!match) return realFetch(url, init);
+  const groupId = Number(match[1]);
+  const fileId = Number(match[2]);
+  const key = `${groupId}:${fileId}`;
   const rawAuth = new Headers(init?.headers).get('authorization') ?? '';
   const token = rawAuth.replace(/^Bearer\s+/i, '');
   if (init?.method !== 'PUT') gets.push(href);
   if (init?.method === 'PUT') {
     const scene = JSON.parse(init.body);
-    recorded.push({ boardId, scene, token: rawAuth });
-    const gate = gates.get(boardId);
-    if (gate) await gate;
-    const status = failBoards.has(boardId) ? 500 : 200;
+    recorded.push({ key, groupId, fileId, scene, token: rawAuth });
+    if (tooLargeFiles.has(key)) {
+      return Response.json({ error: 'file_group_file_too_large' }, { status: 400 });
+    }
+    const status = failFiles.has(key) ? 500 : 200;
     return new Response(null, { status });
   }
-  const accessGate = accessGates.get(token);
-  if (accessGate) {
-    const wake = accessEntered.get(token);
-    if (wake) {
-      accessEntered.delete(token);
-      wake();
-    }
-    await accessGate;
-  }
   const spec = users.get(token);
-  if (spec?.deny) return new Response(null, { status: 403 });
-  const me = spec ?? { id: 7, fullName: 'Тест' };
+  if (spec?.deny) return new Response(null, { status: 404 });
+  const me = spec ?? { id: 7, fullName: 'Тест', canWrite: true, canManage: false };
   return Response.json({
-    board: {
+    file: {
+      id: fileId,
+      groupId,
+      name: 'Схема.excalidraw',
       me: { id: me.id, fullName: me.fullName },
+      canWrite: me.canWrite !== false,
       canManage: me.canManage === true,
-      scene: { elements: [], files: {} },
+      scene: { elements: [], appState: {}, files: {} },
     },
   });
 };
@@ -61,34 +56,24 @@ before(async () => {
 });
 
 after(async () => {
-  failBoards.clear();
-  for (const gate of gates.values()) gate.resolve?.();
-  for (const release of releaseAccess) release();
-  accessGates.clear();
+  failFiles.clear();
+  tooLargeFiles.clear();
   await new Promise((resolve, reject) => wss.close((error) => (error ? reject(error) : resolve())));
   if (httpServer.listening) {
     await new Promise((resolve, reject) => httpServer.close((error) => (error ? reject(error) : resolve())));
   }
 });
 
-function puts(boardId) {
-  return recorded.filter((item) => item.boardId === boardId);
+function puts(groupId, fileId) {
+  const key = `${groupId}:${fileId}`;
+  return recorded.filter((item) => item.key === key);
 }
 
 function shape(version) {
   return { id: 'fig', version, versionNonce: version, index: 'a0' };
 }
 
-async function waitFor(predicate) {
-  const start = Date.now();
-  while (Date.now() - start < 1000) {
-    if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error('timed out');
-}
-
-function join(boardId, token) {
+function join(groupId, fileId, token) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}`);
   const ready = new Promise((resolve, reject) => {
     ws.once('error', reject);
@@ -98,222 +83,212 @@ function join(boardId, token) {
     });
   });
   ws.once('open', () => {
-    ws.send(JSON.stringify({ type: 'join', boardId, token }));
+    ws.send(JSON.stringify({ type: 'join', groupId, fileId, token }));
   });
   return { ws, ready };
 }
 
-function nextError(ws) {
+function nextMessage(ws, type) {
   return new Promise((resolve) => {
     const onMessage = (raw) => {
       const message = JSON.parse(raw.toString());
-      if (message.type !== 'error') return;
+      if (message.type !== type) return;
       ws.off('message', onMessage);
-      resolve(message.error);
+      resolve(message);
     };
     ws.on('message', onMessage);
   });
 }
 
-async function revoke(boardId, token, userIds) {
-  const response = await realFetch(`http://127.0.0.1:${port}/boards/${boardId}/revoke`, {
+async function revoke(groupId, fileId, token, body) {
+  const response = await realFetch(`http://127.0.0.1:${port}/file-groups/${groupId}/files/${fileId}/revoke`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ userIds }),
+    body: JSON.stringify(body),
   });
   return response.status;
 }
 
-test('leaving before debounce still PUTs the scene with the writer token', async () => {
-  const boardId = 9101;
-  const token = 'tok-leave';
-  const { ws, ready } = join(boardId, token);
-  await ready;
-  ws.send(JSON.stringify({ type: 'elements', elements: [shape(2)] }));
-  ws.close();
-  await waitFor(() => puts(boardId).length === 1);
-  assert.equal(puts(boardId)[0].token, `Bearer ${token}`);
-  assert.equal(puts(boardId)[0].scene.elements[0].version, 2);
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  assert.equal(puts(boardId).length, 1);
-});
-
-test('a failed PUT keeps the scene for the next join', async () => {
-  const boardId = 9102;
-  failBoards.add(boardId);
-  const first = join(boardId, 'tok-fail');
+test('drawing and leaving without explicit save does not PUT and drops unsaved room', async () => {
+  const groupId = 10;
+  const fileId = 9101;
+  const token = 'tok-unsaved';
+  const first = join(groupId, fileId, token);
   await first.ready;
-  first.ws.send(JSON.stringify({ type: 'elements', elements: [shape(4)] }));
+  first.ws.send(JSON.stringify({ type: 'elements', elements: [shape(2)] }));
+  await new Promise((resolve) => setTimeout(resolve, 60));
   first.ws.close();
-  await waitFor(() => puts(boardId).length === 1);
-  const second = join(boardId, 'tok-fail');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(puts(groupId, fileId).length, 0);
+
+  // Следующий вход загружает чистое состояние из API, несохранённое отброшено
+  const second = join(groupId, fileId, token);
   const ready = await second.ready;
-  assert.equal(ready.elements[0].version, 4);
+  assert.deepEqual(ready.elements, []);
   second.ws.close();
 });
 
-test('an older PUT does not drop a newer scene', async () => {
-  const boardId = 9103;
-  let release;
-  gates.set(
-    boardId,
-    new Promise((resolve) => {
-      release = resolve;
-    }),
-  );
-  const { ws, ready } = join(boardId, 'tok-race');
-  await ready;
-  ws.send(JSON.stringify({ type: 'elements', elements: [shape(2)] }));
-  await waitFor(() => puts(boardId).length === 1);
-  ws.send(JSON.stringify({ type: 'elements', elements: [shape(5)] }));
-  release();
-  await waitFor(() => puts(boardId).length === 2);
-  assert.equal(puts(boardId)[0].scene.elements[0].version, 2);
-  assert.equal(puts(boardId)[1].scene.elements[0].version, 5);
-  ws.close();
+test('explicit save PUTs merged scene and notifies peers with saved', async () => {
+  const groupId = 10;
+  const fileId = 9102;
+  const tokenA = 'tok-save-a';
+  const tokenB = 'tok-save-b';
+  users.set(tokenA, { id: 21, fullName: 'Автор А', canWrite: true, canManage: true });
+  users.set(tokenB, { id: 22, fullName: 'Автор Б', canWrite: true, canManage: false });
+  const a = join(groupId, fileId, tokenA);
+  const b = join(groupId, fileId, tokenB);
+  try {
+    const aReady = await a.ready;
+    const bReady = await b.ready;
+    assert.equal(aReady.dirty, false);
+    assert.equal(bReady.dirty, false);
+    const bGot = nextMessage(b.ws, 'elements');
+    a.ws.send(JSON.stringify({ type: 'elements', elements: [shape(3)] }));
+    await bGot;
+    assert.equal(puts(groupId, fileId).length, 0);
+
+    // Новый участник видит, что в комнате уже есть несохранённые изменения
+    const late = join(groupId, fileId, tokenB);
+    const lateReady = await late.ready;
+    assert.equal(lateReady.dirty, true);
+    late.ws.close();
+
+    const aAck = nextMessage(a.ws, 'save_ack');
+    const bSaved = nextMessage(b.ws, 'saved');
+    a.ws.send(JSON.stringify({ type: 'save', requestId: 'req-1' }));
+    const ack = await aAck;
+    await bSaved;
+    assert.equal(ack.requestId, 'req-1');
+    assert.equal(ack.ok, true);
+    assert.equal(puts(groupId, fileId).length, 1);
+    assert.equal(puts(groupId, fileId)[0].token, `Bearer ${tokenA}`);
+    assert.equal(puts(groupId, fileId)[0].scene.elements[0].version, 3);
+
+    // После сохранения dirty снова false
+    const afterSave = join(groupId, fileId, tokenB);
+    assert.equal((await afterSave.ready).dirty, false);
+    afterSave.ws.close();
+  } finally {
+    a.ws.close();
+    b.ws.close();
+  }
 });
 
-test('debounce still saves once', async () => {
-  const boardId = 9104;
-  const { ws, ready } = join(boardId, 'tok-wait');
-  await ready;
-  ws.send(JSON.stringify({ type: 'elements', elements: [shape(3)] }));
-  await new Promise((resolve) => setTimeout(resolve, 15));
-  assert.equal(puts(boardId).length, 0);
-  await waitFor(() => puts(boardId).length === 1);
-  assert.equal(puts(boardId)[0].scene.elements[0].version, 3);
-  ws.close();
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  assert.equal(puts(boardId).length, 1);
+test('read-only viewer receives live updates, cannot write or save', async () => {
+  const groupId = 10;
+  const fileId = 9150;
+  const writerToken = 'tok-writer-9150';
+  const viewerToken = 'tok-viewer-9150';
+  users.set(writerToken, { id: 11, fullName: 'Редактор', canWrite: true, canManage: true });
+  users.set(viewerToken, { id: 12, fullName: 'Зритель', canWrite: false, canManage: false });
+  const writer = join(groupId, fileId, writerToken);
+  const viewer = join(groupId, fileId, viewerToken);
+  try {
+    const wReady = await writer.ready;
+    const vReady = await viewer.ready;
+    assert.equal(wReady.canWrite, true);
+    assert.equal(vReady.canWrite, false);
+
+    // Зритель шлёт элемент и save — сервер отвергает
+    viewer.ws.send(JSON.stringify({ type: 'elements', elements: [shape(99)] }));
+    const vAck = nextMessage(viewer.ws, 'save_ack');
+    viewer.ws.send(JSON.stringify({ type: 'save', requestId: 'req-v' }));
+    const ack = await vAck;
+    assert.equal(ack.ok, false);
+    assert.equal(ack.error, 'access_denied');
+    assert.equal(puts(groupId, fileId).length, 0);
+
+    // Редактор рисует — зритель получает live-дельту
+    const viewerGot = nextMessage(viewer.ws, 'elements');
+    writer.ws.send(JSON.stringify({ type: 'elements', elements: [shape(7)] }));
+    const delta = await viewerGot;
+    assert.equal(delta.elements[0].version, 7);
+  } finally {
+    writer.ws.close();
+    viewer.ws.close();
+  }
 });
 
-test('revoke closes every tab, blocks rejoin, and a later stroke is not stored', async () => {
-  const boardId = 9201;
+test('revoking write access closes the writer socket with write_revoked', async () => {
+  const groupId = 10;
+  const fileId = 9160;
+  const writerToken = 'tok-demote-9160';
+  users.set(writerToken, { id: 15, fullName: 'Бывший редактор', canWrite: true, canManage: false });
+  const writer = join(groupId, fileId, writerToken);
+  try {
+    await writer.ready;
+    users.get(writerToken).canWrite = false;
+    const err = await nextMessage(writer.ws, 'error');
+    assert.equal(err.error, 'write_revoked');
+  } finally {
+    writer.ws.close();
+  }
+});
+
+test('revoke closes every tab, blocks rejoin, and closeRoom disconnects everyone', async () => {
+  const groupId = 10;
+  const fileId = 9201;
   const ownerToken = 'tok-owner-9201';
   const partToken = 'tok-part-9201';
-  users.set(ownerToken, { id: 1, fullName: 'Владелец', canManage: true });
-  users.set(partToken, { id: 2, fullName: 'Участник', canManage: false });
+  users.set(ownerToken, { id: 1, fullName: 'Владелец', canWrite: true, canManage: true });
+  users.set(partToken, { id: 2, fullName: 'Участник', canWrite: true, canManage: false });
   const sockets = [];
   try {
-    const owner = join(boardId, ownerToken);
-    const tab1 = join(boardId, partToken);
-    const tab2 = join(boardId, partToken);
+    const owner = join(groupId, fileId, ownerToken);
+    const tab1 = join(groupId, fileId, partToken);
+    const tab2 = join(groupId, fileId, partToken);
     sockets.push(owner.ws, tab1.ws, tab2.ws);
     await owner.ready;
     await tab1.ready;
     await tab2.ready;
 
-    const tab1Error = nextError(tab1.ws);
-    const tab2Error = nextError(tab2.ws);
-    assert.equal(await revoke(boardId, ownerToken, [2]), 204);
-    assert.equal(await tab1Error, 'access_denied');
-    assert.equal(await tab2Error, 'access_denied');
-    try {
-      tab1.ws.send(JSON.stringify({ type: 'elements', elements: [shape(9)] }));
-    } catch {
-      // сокет уже закрыт отзывом
-    }
+    const tab1Error = nextMessage(tab1.ws, 'error');
+    const tab2Error = nextMessage(tab2.ws, 'error');
+    assert.equal(await revoke(groupId, fileId, ownerToken, { userIds: [2] }), 204);
+    assert.equal((await tab1Error).error, 'access_denied');
+    assert.equal((await tab2Error).error, 'access_denied');
 
     users.get(partToken).deny = true;
-    const again = join(boardId, partToken);
+    const again = join(groupId, fileId, partToken);
     sockets.push(again.ws);
     again.ready.catch(() => {});
-    assert.equal(await nextError(again.ws), 'access_denied');
+    assert.equal((await nextMessage(again.ws, 'error')).error, 'access_denied');
 
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    assert.equal(
-      puts(boardId).some((item) => item.scene.elements.some((element) => element.version === 9)),
-      false,
-    );
-
-    owner.ws.send(JSON.stringify({ type: 'elements', elements: [shape(3)] }));
-    await waitFor(() => puts(boardId).some((item) => item.scene.elements[0]?.version === 3));
-    const saved = puts(boardId).at(-1);
-    assert.equal(saved.token, `Bearer ${ownerToken}`);
-    assert.equal(saved.scene.elements[0].version, 3);
+    const ownerErr = nextMessage(owner.ws, 'error');
+    assert.equal(await revoke(groupId, fileId, ownerToken, { closeRoom: true }), 204);
+    assert.equal((await ownerErr).error, 'access_denied');
+    assert.equal(puts(groupId, fileId).length, 0);
   } finally {
     for (const ws of sockets) ws.close();
   }
 });
 
-test('a participant token cannot revoke, and a denied sender cannot write with the owner still connected', async () => {
-  const boardId = 9202;
-  const ownerToken = 'tok-owner-9202';
-  const partToken = 'tok-part-9202';
-  users.set(ownerToken, { id: 3, fullName: 'Владелец', canManage: true });
-  users.set(partToken, { id: 4, fullName: 'Участник', canManage: false });
-  const sockets = [];
+test('oversized or failed save returns save_ack error', async () => {
+  const groupId = 10;
+  const fileId = 9250;
+  tooLargeFiles.add(`${groupId}:${fileId}`);
+  const { ws, ready } = join(groupId, fileId, 'tok-big');
   try {
-    const owner = join(boardId, ownerToken);
-    const part = join(boardId, partToken);
-    sockets.push(owner.ws, part.ws);
-    await owner.ready;
-    await part.ready;
-
-    assert.equal(await revoke(boardId, partToken, [3]), 403);
-    users.get(partToken).deny = true;
-    const denied = nextError(part.ws);
-    assert.equal(await denied, 'access_denied');
-    try {
-      part.ws.send(JSON.stringify({ type: 'elements', elements: [shape(6)] }));
-    } catch {
-      // сокет уже закрыт проверкой права
-    }
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    assert.equal(
-      puts(boardId).some((item) => item.scene.elements.some((element) => element.version === 6)),
-      false,
-    );
-
-    owner.ws.send(JSON.stringify({ type: 'elements', elements: [shape(2)] }));
-    await waitFor(() => puts(boardId).some((item) => item.scene.elements[0]?.version === 2));
-    const saved = puts(boardId).at(-1);
-    assert.equal(saved.token, `Bearer ${ownerToken}`);
-    assert.equal(saved.scene.elements[0].version, 2);
+    await ready;
+    ws.send(JSON.stringify({ type: 'elements', elements: [shape(2)] }));
+    const ackPromise = nextMessage(ws, 'save_ack');
+    ws.send(JSON.stringify({ type: 'save', requestId: 'req-big' }));
+    const ack = await ackPromise;
+    assert.equal(ack.ok, false);
+    assert.equal(ack.error, 'file_group_file_too_large');
   } finally {
-    for (const ws of sockets) ws.close();
+    ws.close();
   }
-});
-
-test('a stroke reaches the peer while the scene PUT is still waiting', async () => {
-  const boardId = 9401;
-  let release;
-  gates.set(
-    boardId,
-    new Promise((resolve) => {
-      release = resolve;
-    }),
-  );
-  const author = join(boardId, 'tok-live-a');
-  const peer = join(boardId, 'tok-live-b');
-  await author.ready;
-  await peer.ready;
-  const before = gets.filter((href) => href.includes(`/boards/${boardId}`)).length;
-  const seen = new Promise((resolve) => {
-    peer.ws.on('message', (raw) => {
-      const message = JSON.parse(raw.toString());
-      if (message.type === 'elements' && message.elements.some((element) => element.version === 4)) resolve('live');
-    });
-  });
-  author.ws.send(JSON.stringify({ type: 'elements', elements: [shape(4)] }));
-  const got = await Promise.race([
-    seen,
-    new Promise((resolve) => setTimeout(() => resolve('slow'), 200)),
-  ]);
-  assert.equal(got, 'live');
-  assert.equal(gets.filter((href) => href.includes(`/boards/${boardId}`)).length, before);
-  release();
-  author.ws.close();
-  peer.ws.close();
 });
 
 test('a second join checks access and does not reload the scene', async () => {
-  const boardId = 9301;
-  const first = join(boardId, 'tok-seed');
+  const groupId = 10;
+  const fileId = 9301;
+  const first = join(groupId, fileId, 'tok-seed');
   await first.ready;
-  const second = join(boardId, 'tok-seed');
+  const second = join(groupId, fileId, 'tok-seed');
   await second.ready;
-  const mine = gets.filter((href) => href.includes(`/boards/${boardId}`));
+  const mine = gets.filter((href) => href.includes(`/file-groups/${groupId}/files/${fileId}/excalidraw`));
   assert.deepEqual(
     mine.map((href) => href.includes('access=1')),
     [false, true],

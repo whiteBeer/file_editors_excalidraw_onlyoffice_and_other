@@ -21,7 +21,12 @@
         iframe.contentWindow.postMessage({ type: 'board-open', config }, targetOrigin);
         return;
       }
-      if (data.type === 'board-save' || data.type === 'board-live') {
+      if (
+        data.type === 'board-live' ||
+        data.type === 'board-dirty' ||
+        data.type === 'board-save-result' ||
+        data.type === 'board-revoked'
+      ) {
         host.dispatchEvent(new CustomEvent(data.type, { detail: data }));
       }
     };
@@ -31,6 +36,9 @@
     this.setTheme = (theme) => {
       config.theme = theme;
       iframe.contentWindow?.postMessage({ type: 'board-theme', theme }, targetOrigin);
+    };
+    this.save = (requestId) => {
+      iframe.contentWindow?.postMessage({ type: 'board-request-save', requestId }, targetOrigin);
     };
     this.destroy = () => {
       iframe.remove();
