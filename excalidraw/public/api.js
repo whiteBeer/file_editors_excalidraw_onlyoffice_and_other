@@ -25,7 +25,8 @@
         data.type === 'board-live' ||
         data.type === 'board-dirty' ||
         data.type === 'board-save-result' ||
-        data.type === 'board-revoked'
+        data.type === 'board-revoked' ||
+        data.type === 'board-token-expired'
       ) {
         host.dispatchEvent(new CustomEvent(data.type, { detail: data }));
       }
@@ -36,6 +37,10 @@
     this.setTheme = (theme) => {
       config.theme = theme;
       iframe.contentWindow?.postMessage({ type: 'board-theme', theme }, targetOrigin);
+    };
+    this.setToken = (token) => {
+      config.token = token;
+      iframe.contentWindow?.postMessage({ type: 'board-token', token }, targetOrigin);
     };
     this.save = (requestId) => {
       iframe.contentWindow?.postMessage({ type: 'board-request-save', requestId }, targetOrigin);

@@ -86,7 +86,8 @@ async function loadFile(groupId, fileId, token, accessOnly = false) {
   const response = await fetch(`${excalidrawApiPath(groupId, fileId)}${query}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (response.status === 401 || response.status === 403 || response.status === 404) {
+  if (response.status === 401) return { expired: true };
+  if (response.status === 403 || response.status === 404) {
     return { denied: true };
   }
   if (!response.ok) return null;
@@ -103,7 +104,10 @@ async function saveScene(groupId, fileId, token, scene) {
     body: JSON.stringify(scene),
   });
   if (response.ok) return { ok: true };
-  if (response.status === 401 || response.status === 403 || response.status === 404) {
+  if (response.status === 401) {
+    return { ok: false, error: 'token_expired' };
+  }
+  if (response.status === 403 || response.status === 404) {
     return { ok: false, error: 'access_denied' };
   }
   if (response.status === 413) {
@@ -139,6 +143,7 @@ function roomOf(groupId, fileId) {
       clients: new Set(),
       seeded: false,
       dirty: false,
+      revision: 0,
       pins: 0,
       revoked: new Set(),
     };
@@ -175,6 +180,7 @@ async function joinRoom(room, token) {
   return enqueue(room, async () => {
     // Комната уже со сценой: второй вход только проверяет право, без чтения файла из MinIO.
     const loaded = await loadFile(room.groupId, room.fileId, token, room.seeded);
+    if (loaded?.expired) return { expired: true };
     const me = loaded?.file?.me;
     if (!me?.id) return null;
     room.revoked.delete(me.id);
@@ -223,7 +229,7 @@ function evictClient(room, client, errorCode) {
 
 function closeEntireRoom(room) {
   for (const client of [...room.clients]) {
-    evictClient(room, client, 'access_denied');
+    evictClient(room, client, 'room_closed');
   }
   dropIfIdle(room);
 }
@@ -268,6 +274,12 @@ async function recheckAccess(room, client) {
     return;
   }
   if (!room.clients.has(client) || room.revoked.has(client.userId)) return;
+  if (loaded?.expired) {
+    evictClient(room, client, 'token_expired');
+    broadcast(room, { type: 'presence', users: presence(room) });
+    dropIfIdle(room);
+    return;
+  }
   if (loaded?.denied) {
     revokeUsers(room, [client.userId], 'access_denied');
     return;
@@ -291,10 +303,11 @@ async function commitRoom(room, client) {
       if (!admitted(room, client) || !client.canWrite) {
         return { ok: false, error: 'access_denied' };
       }
+      const revision = room.revision;
       const scene = {
         elements: room.elements.slice(),
         appState: { ...room.appState },
-        files: room.files,
+        files: { ...room.files },
       };
       let result = { ok: false, error: 'save_failed' };
       try {
@@ -306,9 +319,11 @@ async function commitRoom(room, client) {
         console.error(`file ${room.key}: save failed (${result.error})`);
         return { ok: false, error: result.error || 'save_failed' };
       }
-      room.dirty = false;
-      broadcast(room, { type: 'saved' }, client.ws);
-      return { ok: true };
+      if (room.revision === revision) {
+        room.dirty = false;
+        broadcast(room, { type: 'saved' }, client.ws);
+      }
+      return { ok: true, dirty: room.dirty };
     });
   } finally {
     room.pins -= 1;
@@ -410,6 +425,11 @@ async function onMessage(socket, raw) {
     room.pins += 1;
     try {
       const loaded = await joinRoom(room, token);
+      if (loaded?.expired) {
+        send(socket, { type: 'error', error: 'token_expired' });
+        socket.close();
+        return;
+      }
       const file = loaded?.file;
       const me = file?.me;
       if (!me?.id || room.revoked.has(me.id)) {
@@ -449,6 +469,11 @@ async function onMessage(socket, raw) {
   const room = rooms.get(socket.roomKey);
   if (!admitted(room, socket.client)) return;
 
+  if (message.type === 'auth' && typeof message.token === 'string' && message.token !== '') {
+    socket.client.token = message.token;
+    return;
+  }
+
   if (message.type === 'save') {
     const requestId = typeof message.requestId === 'string' ? message.requestId : '';
     if (!socket.client.canWrite) {
@@ -460,6 +485,7 @@ async function onMessage(socket, raw) {
       type: 'save_ack',
       requestId,
       ok: result.ok === true,
+      ...(result.ok === true ? { dirty: result.dirty === true } : {}),
       ...(result.error ? { error: result.error } : {}),
     });
     return;
@@ -472,6 +498,7 @@ async function onMessage(socket, raw) {
     room.elements = mergeElements(room.elements, message.elements);
     const delta = deltaOf(room.elements, message.elements);
     if (delta.length > 0) {
+      room.revision += 1;
       room.dirty = true;
       broadcast(room, { type: 'elements', elements: delta }, socket);
     }
@@ -480,6 +507,7 @@ async function onMessage(socket, raw) {
 
   if (message.type === 'files' && message.files && typeof message.files === 'object' && !Array.isArray(message.files)) {
     if (Object.keys(message.files).length > 0) {
+      room.revision += 1;
       room.dirty = true;
       room.files = { ...room.files, ...message.files };
       broadcast(room, { type: 'files', files: message.files }, socket);
@@ -490,6 +518,7 @@ async function onMessage(socket, raw) {
   if (message.type === 'appState' && message.appState && typeof message.appState === 'object' && !Array.isArray(message.appState)) {
     const clean = appStateOf(message.appState);
     if (Object.keys(clean).length > 0) {
+      room.revision += 1;
       room.dirty = true;
       room.appState = { ...room.appState, ...clean };
       broadcast(room, { type: 'appState', appState: clean }, socket);
@@ -602,7 +631,7 @@ async function handleRevoke(req, res, groupId, fileId) {
     return;
   }
   const me = loaded?.file?.me;
-  if (!loaded || loaded.denied || !loaded.file?.canManage || !me?.id) {
+  if (!loaded || loaded.denied || loaded.expired || !loaded.file?.canManage || !me?.id) {
     res.writeHead(loaded ? 403 : 503, headers);
     res.end();
     return;

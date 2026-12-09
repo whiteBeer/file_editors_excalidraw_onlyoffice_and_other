@@ -10,6 +10,7 @@ const recorded = [];
 const gets = [];
 const failFiles = new Set();
 const tooLargeFiles = new Set();
+const putGates = new Map();
 const users = new Map();
 const realFetch = globalThis.fetch;
 
@@ -22,17 +23,24 @@ globalThis.fetch = async (url, init) => {
   const key = `${groupId}:${fileId}`;
   const rawAuth = new Headers(init?.headers).get('authorization') ?? '';
   const token = rawAuth.replace(/^Bearer\s+/i, '');
+  const spec = users.get(token);
   if (init?.method !== 'PUT') gets.push(href);
   if (init?.method === 'PUT') {
     const scene = JSON.parse(init.body);
     recorded.push({ key, groupId, fileId, scene, token: rawAuth });
+    const gate = putGates.get(key);
+    if (gate) {
+      gate.entered?.();
+      await gate.promise;
+    }
+    if (spec?.expired) return new Response(null, { status: 401 });
     if (tooLargeFiles.has(key)) {
       return Response.json({ error: 'file_group_file_too_large' }, { status: 400 });
     }
     const status = failFiles.has(key) ? 500 : 200;
     return new Response(null, { status });
   }
-  const spec = users.get(token);
+  if (spec?.expired) return new Response(null, { status: 401 });
   if (spec?.deny) return new Response(null, { status: 404 });
   const me = spec ?? { id: 7, fullName: 'Тест', canWrite: true, canManage: false };
   return Response.json({
@@ -58,6 +66,8 @@ before(async () => {
 after(async () => {
   failFiles.clear();
   tooLargeFiles.clear();
+  for (const gate of putGates.values()) gate.release?.();
+  putGates.clear();
   await new Promise((resolve, reject) => wss.close((error) => (error ? reject(error) : resolve())));
   if (httpServer.listening) {
     await new Promise((resolve, reject) => httpServer.close((error) => (error ? reject(error) : resolve())));
@@ -256,7 +266,7 @@ test('revoke closes every tab, blocks rejoin, and closeRoom disconnects everyone
 
     const ownerErr = nextMessage(owner.ws, 'error');
     assert.equal(await revoke(groupId, fileId, ownerToken, { closeRoom: true }), 204);
-    assert.equal((await ownerErr).error, 'access_denied');
+    assert.equal((await ownerErr).error, 'room_closed');
     assert.equal(puts(groupId, fileId).length, 0);
   } finally {
     for (const ws of sockets) ws.close();
@@ -295,4 +305,105 @@ test('a second join checks access and does not reload the scene', async () => {
   );
   first.ws.close();
   second.ws.close();
+});
+
+test('edits arriving during in-flight save keep room dirty and skip saved broadcast', async () => {
+  const groupId = 10;
+  const fileId = 9350;
+  const key = `${groupId}:${fileId}`;
+  const tokenA = 'tok-race-a';
+  const tokenB = 'tok-race-b';
+  users.set(tokenA, { id: 31, fullName: 'А', canWrite: true, canManage: true });
+  users.set(tokenB, { id: 32, fullName: 'Б', canWrite: true, canManage: false });
+
+  let enteredResolve;
+  let releasePut;
+  const putEntered = new Promise((resolve) => {
+    enteredResolve = resolve;
+  });
+  putGates.set(key, {
+    entered: enteredResolve,
+    promise: new Promise((resolve) => {
+      releasePut = resolve;
+    }),
+    release: () => releasePut?.(),
+  });
+
+  const a = join(groupId, fileId, tokenA);
+  const b = join(groupId, fileId, tokenB);
+  try {
+    await a.ready;
+    await b.ready;
+
+    let peerGotSaved = false;
+    b.ws.on('message', (raw) => {
+      if (JSON.parse(raw.toString()).type === 'saved') peerGotSaved = true;
+    });
+
+    const bGotFirst = nextMessage(b.ws, 'elements');
+    a.ws.send(JSON.stringify({ type: 'elements', elements: [shape(2)] }));
+    await bGotFirst;
+
+    const aAck = nextMessage(a.ws, 'save_ack');
+    a.ws.send(JSON.stringify({ type: 'save', requestId: 'req-race' }));
+    await putEntered;
+
+    // Пока PUT летит в API, второй участник вносит новую правку
+    const aGotSecond = nextMessage(a.ws, 'elements');
+    b.ws.send(JSON.stringify({ type: 'elements', elements: [shape(5)] }));
+    await aGotSecond;
+
+    releasePut();
+    const ack = await aAck;
+    assert.equal(ack.ok, true);
+    assert.equal(ack.dirty, true);
+    assert.equal(peerGotSaved, false);
+
+    // Новый участник видит, что в комнате остались несохранённые правки
+    const observer = join(groupId, fileId, tokenB);
+    const obsReady = await observer.ready;
+    assert.equal(obsReady.dirty, true);
+    assert.equal(obsReady.elements[0].version, 5);
+    observer.ws.close();
+  } finally {
+    putGates.delete(key);
+    releasePut?.();
+    a.ws.close();
+    b.ws.close();
+  }
+});
+
+test('expired JWT reports token_expired on save and recheck without permanently revoking user', async () => {
+  const groupId = 10;
+  const fileId = 9360;
+  const oldToken = 'tok-exp-old';
+  const freshToken = 'tok-exp-fresh';
+  users.set(oldToken, { id: 41, fullName: 'Истекающий', canWrite: true, canManage: false });
+  users.set(freshToken, { id: 41, fullName: 'Истекающий', canWrite: true, canManage: false });
+
+  const first = join(groupId, fileId, oldToken);
+  try {
+    await first.ready;
+    users.get(oldToken).expired = true;
+
+    const ackPromise = nextMessage(first.ws, 'save_ack');
+    first.ws.send(JSON.stringify({ type: 'save', requestId: 'req-exp' }));
+    const ack = await ackPromise;
+    assert.equal(ack.ok, false);
+    assert.equal(ack.error, 'token_expired');
+
+    const err = await nextMessage(first.ws, 'error');
+    assert.equal(err.error, 'token_expired');
+
+    // С обновлённым токеном пользователь спокойно переподключается (не попал в revoked)
+    const second = join(groupId, fileId, freshToken);
+    try {
+      const ready = await second.ready;
+      assert.equal(ready.canWrite, true);
+    } finally {
+      second.ws.close();
+    }
+  } finally {
+    first.ws.close();
+  }
 });

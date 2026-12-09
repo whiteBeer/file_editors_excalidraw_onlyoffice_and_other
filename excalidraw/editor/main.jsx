@@ -69,6 +69,7 @@ function Canvas({ session, theme }) {
   const lastAppStateRef = useRef('');
   const sentAppStateRef = useRef('');
   const wsRef = useRef(null);
+  const reconnectTimerRef = useRef(null);
   const flushTimerRef = useRef(null);
   const lastFlushAtRef = useRef(0);
   const sentVersionsRef = useRef(new Map());
@@ -76,7 +77,10 @@ function Canvas({ session, theme }) {
   const pointerAtRef = useRef(0);
   const closedRef = useRef(false);
   const deniedRef = useRef(false);
+  const waitingTokenRef = useRef(false);
+  const tokenRef = useRef(session.token);
   const dirtyRef = useRef(false);
+  const localAppStateDirtyRef = useRef(false);
   const localEditedBeforeReadyRef = useRef(false);
   const pendingSaveRef = useRef(null);
   const collabRef = useRef(new Map());
@@ -211,6 +215,9 @@ function Canvas({ session, theme }) {
       return;
     }
 
+    if (stateSig !== lastAppStateRef.current) {
+      localAppStateDirtyRef.current = true;
+    }
     setDirty(true);
     const socket = wsRef.current;
     const live = socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING);
@@ -258,6 +265,10 @@ function Canvas({ session, theme }) {
 
   const connect = () => {
     if (deniedRef.current || closedRef.current) return;
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     const previous = wsRef.current;
     wsRef.current = null;
     previous?.close();
@@ -269,7 +280,7 @@ function Canvas({ session, theme }) {
           type: 'join',
           groupId: session.groupId,
           fileId: session.fileId,
-          token: session.token,
+          token: tokenRef.current,
         }),
       );
     };
@@ -284,12 +295,13 @@ function Canvas({ session, theme }) {
       if (!api) return;
       if ((message.type === 'ready' || message.type === 'elements') && message.elements) {
         beginApply();
+        const isReady = message.type === 'ready';
         const currentElements = api.getSceneElementsIncludingDeleted();
         const before = currentElements.map((element) => ({
           id: element.id,
           version: element.version,
         }));
-        const remoteAppState = message.type === 'ready' ? pickAppState(message.appState) : {};
+        const remoteAppState = isReady ? pickAppState(message.appState) : {};
         const reconciled = reconcileElements(currentElements, message.elements, api.getAppState());
         const currentAppState = pickAppState(api.getAppState());
         const nextAppState = { ...currentAppState, ...remoteAppState };
@@ -305,24 +317,45 @@ function Canvas({ session, theme }) {
             captureUpdate: CaptureUpdateAction.NEVER,
           });
         }
-        rememberAppliedScene(before, reconciled, sentVersionsRef.current);
+        let unsentLocal = false;
+        if (isReady) {
+          // Сверяемся с фактическим состоянием комнаты: после переподключения сервер мог перечитать старый файл из MinIO.
+          sentVersionsRef.current.clear();
+          rememberElementVersions(message.elements, sentVersionsRef.current);
+          sentFileSizesRef.current.clear();
+          const remoteFiles = asFiles(message.files);
+          rememberFileSizes(remoteFiles, sentFileSizesRef.current);
+          if (message.files) absorbFiles(message.files);
+          const mergedFiles = { ...asFiles(api.getFiles()), ...remoteFiles };
+          const hasPendingElements = pendingElements(reconciled, sentVersionsRef.current).length > 0;
+          const hasPendingFiles = Object.keys(pendingFiles(mergedFiles, sentFileSizesRef.current)).length > 0;
+          const remoteAppStateSig = JSON.stringify(remoteAppState);
+          const hasPendingAppState = localAppStateDirtyRef.current && nextAppStateSig !== remoteAppStateSig;
+          sentAppStateRef.current = hasPendingAppState ? remoteAppStateSig : nextAppStateSig;
+          unsentLocal =
+            localEditedBeforeReadyRef.current ||
+            hasPendingElements ||
+            hasPendingFiles ||
+            hasPendingAppState;
+        } else {
+          rememberAppliedScene(before, reconciled, sentVersionsRef.current);
+          sentAppStateRef.current = nextAppStateSig;
+        }
         lastVersionRef.current = getSceneVersion(reconciled);
         lastAppStateRef.current = nextAppStateSig;
-        sentAppStateRef.current = nextAppStateSig;
-        if (message.type === 'ready' && message.files) absorbFiles(message.files);
-        if (message.type === 'ready' && typeof message.canWrite === 'boolean') {
+        if (isReady && typeof message.canWrite === 'boolean') {
           canWriteRef.current = message.canWrite;
           setCanWrite(message.canWrite);
         }
         hydratedRef.current = true;
         endApplyNextFrame();
-        if (message.type === 'ready') {
+        if (isReady) {
+          waitingTokenRef.current = false;
           postParent({ type: 'board-live', live: true });
-          const nextDirty =
-            canWriteRef.current && (message.dirty === true || localEditedBeforeReadyRef.current);
+          const nextDirty = canWriteRef.current && (message.dirty === true || unsentLocal);
           dirtyRef.current = nextDirty;
           postParent({ type: 'board-dirty', dirty: nextDirty });
-          if (canWriteRef.current && localEditedBeforeReadyRef.current) {
+          if (canWriteRef.current && unsentLocal) {
             localEditedBeforeReadyRef.current = false;
             flushCollab(true);
           }
@@ -374,7 +407,19 @@ function Canvas({ session, theme }) {
         }
         if (message.ok === true) {
           localEditedBeforeReadyRef.current = false;
-          setDirty(false);
+          if (message.dirty !== true) {
+            localAppStateDirtyRef.current = false;
+          }
+          setDirty(message.dirty === true);
+        } else if (message.error === 'token_expired') {
+          postParent({ type: 'board-token-expired' });
+          postParent({
+            type: 'board-save-result',
+            requestId: message.requestId || '',
+            fallback: true,
+            scene: snapshotScene(),
+          });
+          return;
         }
         postParent({
           type: 'board-save-result',
@@ -385,10 +430,31 @@ function Canvas({ session, theme }) {
       }
       if (message.type === 'saved') {
         localEditedBeforeReadyRef.current = false;
+        localAppStateDirtyRef.current = false;
         setDirty(false);
       }
       if (message.type === 'error') {
-        const revoked = message.error === 'access_denied' || message.error === 'write_revoked';
+        if (message.error === 'token_expired') {
+          waitingTokenRef.current = true;
+          postParent({ type: 'board-live', live: false });
+          if (pendingSaveRef.current) {
+            const requestId = pendingSaveRef.current;
+            pendingSaveRef.current = null;
+            postParent({
+              type: 'board-save-result',
+              requestId,
+              fallback: true,
+              scene: snapshotScene(),
+            });
+          }
+          postParent({ type: 'board-token-expired' });
+          ws.close();
+          return;
+        }
+        const revoked =
+          message.error === 'access_denied' ||
+          message.error === 'write_revoked' ||
+          message.error === 'room_closed';
         deniedRef.current = revoked;
         postParent({ type: 'board-live', live: false });
         if (pendingSaveRef.current) {
@@ -418,7 +484,13 @@ function Canvas({ session, theme }) {
           scene: snapshotScene(),
         });
       }
-      if (!closedRef.current && !deniedRef.current) window.setTimeout(connect, 3000);
+      if (!closedRef.current && !deniedRef.current) {
+        const delay = waitingTokenRef.current ? 10_000 : 3000;
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          connect();
+        }, delay);
+      }
     };
   };
 
@@ -449,11 +521,25 @@ function Canvas({ session, theme }) {
       if (data.type === 'board-request-save') {
         requestSaveRef.current(typeof data.requestId === 'string' ? data.requestId : '');
       }
+      if (data.type === 'board-token' && typeof data.token === 'string' && data.token !== '') {
+        tokenRef.current = data.token;
+        waitingTokenRef.current = false;
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'auth', token: data.token }));
+        } else if (!closedRef.current && !deniedRef.current) {
+          connectRef.current();
+        }
+      }
     };
     window.addEventListener('message', onMessage);
     return () => {
       closedRef.current = true;
       window.removeEventListener('message', onMessage);
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       if (flushTimerRef.current !== null) {
         window.clearTimeout(flushTimerRef.current);
         flushTimerRef.current = null;
